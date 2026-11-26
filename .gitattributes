@@ -1,0 +1,4 @@
+# 让 Git 自动处理文本文件
+* text=auto
+# 强制 Python 脚本在检出时保持 LF 换行符，避免跨平台冲突
+*.py text eol=lf

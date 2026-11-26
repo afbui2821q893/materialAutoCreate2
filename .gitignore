@@ -1,1 +1,5 @@
 1.txt
+__pycache__/
+clock-site/
+*.xls
+*.xlsx
