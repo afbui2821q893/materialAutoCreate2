@@ -175,8 +175,13 @@ def q2b_str(text: str) -> str:
 
 def clean_text(text: str, space_replacement: str) -> str:
     """先全角转半角，再做符号替换（修复原脚本先替换后转换、
-    导致全角空格和全角＊漏处理的顺序问题）。"""
+    导致全角空格和全角＊漏处理的顺序问题）。
+
+    OA 单元格常用 &nbsp; 占位，取到的文本里是 Unicode 空白（U+00A0 等），
+    普通的 replace(" ") 匹配不到，所以先把所有空白统一成半角空格。
+    """
     text = q2b_str(text.strip())
+    text = re.sub(r"\s", " ", text)
     return text.replace(" ", space_replacement).replace("*", "x")
 
 
