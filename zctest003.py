@@ -391,9 +391,14 @@ def write_excel(rows: list[ModifyRow]) -> None:
         cell.fill = header_fill
         cell.alignment = Alignment(horizontal="center", vertical="center")
 
-    # 数据行
+    # 数据行：写入前把「修改前/后主体项」再做一次全角转半角，确保 OA 里
+    # 输入的全角符号（：，（），％ 等）不会带进 Excel，避免后续与 PLM 系统值
+    # 比对时因全半角差异被判为"修改前值与系统不匹配"。
     for row in rows:
-        ws.append(row.to_list())
+        values = row.to_list()
+        values[5] = q2b_str(values[5])      # 修改前主体项
+        values[6] = q2b_str(values[6])      # 修改后主体项
+        ws.append(values)
 
     # 列宽自适应（按内容长度估算），并冻结首行
     for col_idx, _ in enumerate(OUTPUT_HEADERS, start=1):
