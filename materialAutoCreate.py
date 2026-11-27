@@ -65,6 +65,10 @@ POPUP_TIMEOUT_MS = 5_000
 DETAIL_TIMEOUT_MS = 20_000
 NEW_TAB_TIMEOUT_MS = 15_000
 PLM_TIMEOUT_SEC = 60
+# 料号回填后的回读校验：每次填完等多久确认值真的落进输入框
+FILL_VERIFY_TIMEOUT_MS = 15_000
+FILL_RETRY_INTERVAL_MS = 500
+FILL_MAX_ATTEMPTS = 3
 
 # 列表页每行的第 2 列（流程标题），点击可打开详情
 ROW_CELL_SELECTOR = "tbody.ant-table-tbody tr.ant-table-row td:nth-child(2)"
@@ -203,7 +207,11 @@ def clean_text(text: str, space_replacement: str) -> str:
 
 
 def normalize_unit(unit: str) -> str:
-    """页面单位 -> 标准单位码（只保留大写英文）。"""
+    """页面单位 -> 标准单位码（只保留大写英文）。
+
+    单位不在映射表里时不能留空——PLM 的单位是必填项，空值会导致整条物料
+    创建失败，所以统一兜底为 PCS。
+    """
     unit = q2b_str(unit.strip())
     if unit in ("g", "G", "克"):
         return "G"
@@ -211,12 +219,8 @@ def normalize_unit(unit: str) -> str:
         if unit in q2b_str(pattern):
             return re.search(r"[A-Za-z0-9]+", pattern).group().upper()
 
-    letters = "".join(re.findall(r"[A-Za-z]+", unit))
-    if not letters:
-        log.warning("  单位无法识别: %r（不含英文），写入空值", unit)
-        return ""
-    log.debug("  单位映射表未收录: %r，仅保留英文并大写: %s", unit, letters.upper())
-    return letters.upper()
+    log.warning("  单位不在映射表中: %r，按默认单位 PCS 写入", unit)
+    return "PCS"
 
 
 # -------------------------------------------------------------- PLM 接口 --
@@ -509,16 +513,59 @@ def parse_detail(detail) -> list[MaterialRow] | None:
     return rows
 
 
-def fill_code_item(box, code: str) -> None:
-    """向单个料号输入框填入料号。
+def fill_code_item(box, code: str, attempts: int = FILL_MAX_ATTEMPTS) -> bool:
+    """向单个料号输入框填入料号，并回读确认真的写进去了。
 
     泛微的自定义输入组件在已有值时会把 fill 当成继续输入，导致料号拼在旧值
     后面；这里先点击聚焦、Ctrl+A 全选、Delete 清空，再 fill 写入。
+    另外组件在异步重渲染时可能把刚填入的值清掉，所以写完要回读校验，
+    不一致就重试；返回是否最终写入成功。
     """
-    box.click()
-    box.press("Control+A")
-    box.press("Delete")
-    box.fill(code)
+    for attempt in range(1, attempts + 1):
+        box.click()
+        box.press("Control+A")
+        box.press("Delete")
+        box.fill(code)
+        try:
+            if box.input_value(timeout=2_000).strip() == code:
+                return True
+        except PWTimeoutError:
+            pass
+        if attempt < attempts:
+            log.warning("  料号 %s 第 %d 次填入后回读不一致，重试", code, attempt)
+    return False
+
+
+def ensure_codes_filled(page, inputs, targets: dict[int, str]) -> list[tuple[int, str]]:
+    """等所有料号真正填进输入框后再允许切换页面。
+
+    targets: {输入框下标(0-based): 料号}
+    返回最终仍未写入成功的 [(输入框下标, 料号)]，空列表表示全部确认完成。
+    """
+    if not targets:
+        return []
+
+    deadline = time.monotonic() + FILL_VERIFY_TIMEOUT_MS / 1000
+    while True:
+        missing: list[tuple[int, str]] = []
+        for idx, code in targets.items():
+            try:
+                actual = inputs.nth(idx).input_value(timeout=2_000).strip()
+            except Exception:
+                actual = None
+            if actual != code:
+                missing.append((idx, code))
+
+        if not missing:
+            return []
+        if time.monotonic() >= deadline:
+            return missing
+
+        # 还没就位：重新填一次，再继续等
+        log.warning("  还有 %d 个料号未写入，重新填充", len(missing))
+        for idx, code in missing:
+            fill_code_item(inputs.nth(idx), code, attempts=1)
+        page.wait_for_timeout(FILL_RETRY_INTERVAL_MS)
 
 
 # ------------------------------------------------------------------ 主流程 --
@@ -575,6 +622,7 @@ def run(username: str, password: str) -> int:
                     input_count = inputs.count()
                     log.info("  详情页有 %d 个料号输入框", input_count)
 
+                    fill_targets: dict[int, str] = {}
                     for plm_res in plm_results:
                         row = next((r for r in rows if r.index == plm_res.index), None)
                         if row is None:
@@ -601,15 +649,29 @@ def run(username: str, password: str) -> int:
                             print(f"[分类不匹配] 料号={plm_res.material_code}, 分类={row.classification}")
                             continue
 
-                        # 校验通过 → 填回输入框（行号 1 对应第 0 个输入框，依次类推）
+                        # 校验通过 → 记录待填（行号 1 对应第 0 个输入框，依次类推）
                         inp_idx = plm_res.index - 1
                         if inp_idx < input_count:
-                            fill_code_item(inputs.nth(inp_idx), plm_res.material_code)
-                            stats["filled"] += 1
+                            fill_targets[inp_idx] = plm_res.material_code
                             log.info("  明细第 %d 行填入 %s", plm_res.index, plm_res.material_code)
                         else:
                             log.error("  明细第 %d 行找不到对应的料号输入框（共 %d 个）",
                                       plm_res.index, input_count)
+
+                    # 逐个写入并回读校验，全部确认写完才允许切到下一页；
+                    # 否则页面切走会让 input 失去焦点、已填内容来不及提交到表单。
+                    for inp_idx, code in fill_targets.items():
+                        fill_code_item(inputs.nth(inp_idx), code)
+                    unfilled = ensure_codes_filled(detail, inputs, fill_targets)
+                    verified = len(fill_targets) - len(unfilled)
+                    stats["filled"] += verified
+                    if unfilled:
+                        log.error("  以下输入框的料号未能写入（行号 → 料号）: %s，请人工核对",
+                                  {idx + 1: code for idx, code in unfilled})
+                        log.error("  已确认写入 %d/%d 个料号后才继续处理下一条申请",
+                                  verified, len(fill_targets))
+                    else:
+                        log.info("  已确认 %d 个料号全部写入完成", verified)
 
                     stats["success"] += 1
 
