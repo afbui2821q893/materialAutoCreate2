@@ -69,6 +69,10 @@ PLM_TIMEOUT_SEC = 60
 FILL_VERIFY_TIMEOUT_MS = 15_000
 FILL_RETRY_INTERVAL_MS = 500
 FILL_MAX_ATTEMPTS = 3
+# 搜索结果确认：轮询间隔 / 判定"稳定"所需时长 / 点击后最小等待
+SEARCH_POLL_MS = 250
+SEARCH_SETTLE_MS = 1_200
+SEARCH_MIN_WAIT_MS = 800
 
 # 列表页每行的第 2 列（流程标题），点击可打开详情
 ROW_CELL_SELECTOR = "tbody.ant-table-tbody tr.ant-table-row td:nth-child(2)"
@@ -335,6 +339,66 @@ def login(page, username: str, password: str) -> None:
     page.reload(wait_until="domcontentloaded")
 
 
+def _read_row_texts(page) -> list[str]:
+    """读取当前列表所有行的标题文本（用于判断表格内容是否还在变化）。"""
+    return [t.strip() for t in page.locator(ROW_CELL_SELECTOR).all_text_contents()]
+
+
+def _spinner_visible(page) -> bool:
+    return page.locator(".ant-spin-spinning").count() > 0
+
+
+def wait_search_settled(page, before: list[str],
+                        timeout_ms: int = DETAIL_TIMEOUT_MS) -> list[str]:
+    """等搜索结果真正渲染完毕，返回最终列表内容。
+
+    只判断"内容和搜索前不同"并不可靠：搜索请求返回之前，旧的表格可能还在
+    继续渲染，行数会从已渲染的几行涨到全量（曾出现实际 2 条、却读到 11 条）。
+    所以改用"内容稳定"作为收敛条件：
+      1. 点击后先等一小段时间，让请求发出去、loading 遮罩有机会出现；
+      2. 每 SEARCH_POLL_MS 读一次行文本，内容一变就重置稳定计时；
+      3. loading 消失、且内容连续 SEARCH_SETTLE_MS 不再变化，才认为渲染完成。
+    """
+    deadline = time.monotonic() + timeout_ms / 1000
+    started = time.monotonic()
+    last = _read_row_texts(page)
+    stable_since = time.monotonic()
+    spinner_seen = False
+
+    while True:
+        page.wait_for_timeout(SEARCH_POLL_MS)
+        now = time.monotonic()
+        spinning = _spinner_visible(page)
+        if spinning:
+            spinner_seen = True
+            stable_since = now          # loading 期间不算稳定
+
+        current = _read_row_texts(page)
+        if current != last:
+            last = current
+            stable_since = now
+            continue
+
+        settled = (now - stable_since) * 1000 >= SEARCH_SETTLE_MS
+        waited_enough = (now - started) * 1000 >= SEARCH_MIN_WAIT_MS
+        # 内容一直没变时，要求至少完整观察过一个 loading 周期，避免请求还没
+        # 发出去就按旧列表收工
+        observed_load = spinner_seen or (now - started) * 1000 >= SEARCH_SETTLE_MS * 2
+
+        if settled and waited_enough and not spinning and observed_load:
+            empty = page.locator(".ant-table-placeholder").count() > 0
+            if current or empty:
+                if current == before:
+                    log.info("搜索结果与搜索前一致（均为 %d 条）", len(current))
+                else:
+                    log.info("搜索结果已刷新，共 %d 条", len(current))
+                return current
+
+        if now >= deadline:
+            log.warning("等待搜索结果稳定超时，按当前列表继续（共 %d 条）", len(current))
+            return current
+
+
 def search_pending_requests(page) -> None:
     log.info("高级搜索: %s / 待处理", PROCESS_TITLE)
     page.locator(".wea-advanced-search").first.click()
@@ -349,25 +413,10 @@ def search_pending_requests(page) -> None:
         search_btn = page.get_by_role(
             "button", name=re.compile(r"^\s*搜\s*索\s*$"))
 
-    # 点击前先抓列表快照，避免读到搜索前的旧列表
-    before = [t.strip() for t in page.locator(ROW_CELL_SELECTOR).all_text_contents()]
+    # 点击前先抓一份快照，仅用于日志判断结果是否真的变化
+    before = _read_row_texts(page)
     search_btn.first.click()
-
-    deadline = time.monotonic() + DETAIL_TIMEOUT_MS / 1000
-    while True:
-        try:
-            page.wait_for_selector(".ant-spin-spinning", state="hidden", timeout=1000)
-        except PWTimeoutError:
-            pass
-        current = [t.strip() for t in page.locator(ROW_CELL_SELECTOR).all_text_contents()]
-        empty = page.locator(".ant-table-placeholder").count() > 0
-        if current != before and (current or empty):
-            log.info("搜索结果已刷新，共 %d 条", len(current))
-            return
-        if time.monotonic() >= deadline:
-            log.warning("等待搜索结果刷新超时，按当前列表继续")
-            return
-        page.wait_for_timeout(300)
+    wait_search_settled(page, before)
 
 
 def open_detail(context, page, cell) -> tuple[object, bool]:
