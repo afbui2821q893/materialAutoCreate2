@@ -69,6 +69,8 @@ PLM_TIMEOUT_SEC = 60
 FILL_VERIFY_TIMEOUT_MS = 15_000
 FILL_RETRY_INTERVAL_MS = 500
 FILL_MAX_ATTEMPTS = 3
+# 全部料号写入后，需要保持匹配的最短时长（防页面重渲染把值冲掉）
+FILL_STABLE_MS = 1_200
 # 搜索结果确认：轮询间隔 / 判定"稳定"所需时长 / 点击后最小等待
 SEARCH_POLL_MS = 250
 SEARCH_SETTLE_MS = 1_200
@@ -585,8 +587,27 @@ def fill_code_item(box, code: str, attempts: int = FILL_MAX_ATTEMPTS) -> bool:
     return False
 
 
+def wait_detail_data_ready(detail) -> None:
+    """等详情页的数据加载完成（表单被服务端数据回填/重渲染结束）。
+
+    第一条申请打开时页面脚本、字典项都是首次加载，DOM 骨架先出现、随后
+    才用接口数据把整个表单重渲染一遍；如果这次重渲染发生在我们的填充动作
+    之后，刚写进去的料号会被清掉（表现为"第一条填不上，后面几条正常"）。
+    这里显式等一次 networkidle，再留一小段静置时间，尽量避免撞上重渲染。
+    """
+    try:
+        detail.wait_for_load_state("networkidle", timeout=DETAIL_TIMEOUT_MS)
+    except PWTimeoutError:
+        log.warning("  详情页 networkidle 超时，继续尝试填充")
+    detail.wait_for_timeout(FILL_RETRY_INTERVAL_MS)
+
+
 def ensure_codes_filled(page, inputs, targets: dict[int, str]) -> list[tuple[int, str]]:
-    """等所有料号真正填进输入框后再允许切换页面。
+    """等所有料号真正填进输入框并保持稳定后，才允许切换页面。
+
+    除逐项回读外，还要求「全部匹配」的状态持续 FILL_STABLE_MS：详情页在
+    数据加载完成前做过一次整体重渲染，会把已填内容冲掉，只在瞬间回读是
+    检测不到的。
 
     targets: {输入框下标(0-based): 料号}
     返回最终仍未写入成功的 [(输入框下标, 料号)]，空列表表示全部确认完成。
@@ -595,6 +616,8 @@ def ensure_codes_filled(page, inputs, targets: dict[int, str]) -> list[tuple[int
         return []
 
     deadline = time.monotonic() + FILL_VERIFY_TIMEOUT_MS / 1000
+    stable_since: float | None = None
+
     while True:
         missing: list[tuple[int, str]] = []
         for idx, code in targets.items():
@@ -605,15 +628,23 @@ def ensure_codes_filled(page, inputs, targets: dict[int, str]) -> list[tuple[int
             if actual != code:
                 missing.append((idx, code))
 
+        now = time.monotonic()
         if not missing:
-            return []
-        if time.monotonic() >= deadline:
-            return missing
+            # 全部就位：再观察一段时间，确认没有被页面重渲染覆盖
+            if stable_since is None:
+                stable_since = now
+            if (now - stable_since) * 1000 >= FILL_STABLE_MS:
+                return []
+        else:
+            stable_since = None
+            if now >= deadline:
+                return missing
+            log.warning("  还有 %d 个料号未写入，重新填充", len(missing))
+            for idx, code in missing:
+                fill_code_item(inputs.nth(idx), code, attempts=1)
 
-        # 还没就位：重新填一次，再继续等
-        log.warning("  还有 %d 个料号未写入，重新填充", len(missing))
-        for idx, code in missing:
-            fill_code_item(inputs.nth(idx), code, attempts=1)
+        if now >= deadline:
+            return missing
         page.wait_for_timeout(FILL_RETRY_INTERVAL_MS)
 
 
@@ -654,6 +685,7 @@ def run(username: str, password: str) -> int:
 
                 try:
                     detail.wait_for_load_state("domcontentloaded")
+                    wait_detail_data_ready(detail)
                     rows = parse_detail(detail)
                     if rows is None:
                         stats["skipped"] += 1
